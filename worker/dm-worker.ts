@@ -49,6 +49,45 @@ worker.on("error", (err) => {
   if (isQuotaExceeded(err)) tripQuotaBreaker("bullmq", err);
 });
 
+// A transient failure (e.g. a DNS blip resolving Upstash) must not kill the
+// worker outright — it is the hourly EAI_AGAIN death (2026-12-03). Stay alive
+// for transient network errors; anything else exits so the supervisor can
+// restart the process cleanly.
+const TRANSIENT_ERROR_PATTERN =
+  /EAI_AGAIN|ECONNRESET|ETIMEDOUT|ENOTFOUND|EPIPE/i;
+function isTransientError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  const code = (error as { code?: unknown } | null)?.code;
+  return (
+    TRANSIENT_ERROR_PATTERN.test(message) ||
+    (typeof code === "string" && TRANSIENT_ERROR_PATTERN.test(code))
+  );
+}
+process.on("uncaughtException", (err) => {
+  if (isTransientError(err)) {
+    console.error(
+      "[DM Worker] Transient uncaught error — staying alive:",
+      err.message
+    );
+    return;
+  }
+  console.error("[DM Worker] Fatal uncaught exception — exiting:", err);
+  process.exit(1);
+});
+process.on("unhandledRejection", (reason) => {
+  if (isTransientError(reason)) {
+    const message =
+      reason instanceof Error ? reason.message : String(reason ?? "");
+    console.error(
+      "[DM Worker] Transient unhandled rejection — staying alive:",
+      message
+    );
+    return;
+  }
+  console.error("[DM Worker] Fatal unhandled rejection — exiting:", reason);
+  process.exit(1);
+});
+
 console.log("[DM Worker] Started");
 
 async function heartbeat() {

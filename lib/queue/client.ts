@@ -13,6 +13,24 @@ export function getRedisConnection(): Redis {
   if (!connection) {
     connection = new Redis(process.env.REDIS_URL!, {
       maxRetriesPerRequest: null, // Required by BullMQ
+      // A transient DNS blip (EAI_AGAIN) must not kill the process: keep
+      // retrying with backoff instead of giving up (2026-12-03). ioredis
+      // retries by default; this makes the delay explicit and caps it so
+      // reconnects stay quick once DNS recovers.
+      retryStrategy: (times: number) => Math.min(times * 100, 5000),
+      // Reconnect (rather than surfacing a fatal error) on transient
+      // network failures.
+      reconnectOnError: (err: Error) =>
+        /EAI_AGAIN|ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND/i.test(
+          err.message
+        ),
+      keepAlive: 10000,
+    });
+    // Without a listener, an 'error' on this raw client is thrown as
+    // uncaught and kills the process — the exact death seen hourly on
+    // EAI_AGAIN (2026-12-03). Log it and let the retry strategy recover.
+    connection.on("error", (err: Error) => {
+      console.error("[Redis] Connection error (retrying):", err.message);
     });
   }
   return connection;
