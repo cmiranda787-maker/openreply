@@ -2,7 +2,9 @@ import { getRedisConnection } from "@/lib/queue/client";
 
 const WORKER_HEALTH_KEY = "health:worker:dm";
 const WORKER_ALERTS_KEY = "alerts:worker:dm";
-const WORKER_HEARTBEAT_TTL_SECONDS = 120;
+// Heartbeat fires every 5 min (see worker/dm-worker.ts) to stay inside the
+// Upstash free tier — TTL gives one missed beat of slack (2026-10-06).
+const WORKER_HEARTBEAT_TTL_SECONDS = 600;
 
 export interface WorkerHeartbeat {
   status: "running";

@@ -6,12 +6,48 @@ import os from "node:os";
 
 const worker = createDMWorker();
 const startedAt = new Date().toISOString();
-const HEARTBEAT_INTERVAL_MS = 30_000;
+// Redis is on the Upstash free tier (500K commands/month). The heartbeat used
+// to fire every 30s and the comment poll every 5 min — together with BullMQ's
+// idle loops that burned the whole monthly quota in days (2026-10-06).
+// Heartbeat is now every 5 min (matches WORKER_HEARTBEAT_TTL_SECONDS = 600);
+// the poll safety net every 15 min is plenty for a shadow soak.
+const HEARTBEAT_INTERVAL_MS = Number(
+  process.env.WORKER_HEARTBEAT_INTERVAL_MS ?? 5 * 60_000
+);
 // Polling safety net for comments that webhooks miss. Runs in the worker because
 // it must fire every few minutes and Vercel's free crons only run once a day.
 const POLL_INTERVAL_MS = Number(
-  process.env.COMMENT_POLL_INTERVAL_MS ?? 5 * 60_000
+  process.env.COMMENT_POLL_INTERVAL_MS ?? 15 * 60_000
 );
+
+// Quota circuit breaker: when the Upstash free tier is exhausted, Redis rejects
+// every command. Without this the worker error-spams multi-MB logs and burns
+// CPU for nothing. Exit cleanly instead — the watchdog restarts hourly, which
+// is the natural retry once the quota resets.
+let quotaTripped = false;
+function isQuotaExceeded(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return /max requests limit exceeded/i.test(message);
+}
+function tripQuotaBreaker(where: string, error: unknown) {
+  if (quotaTripped) return;
+  quotaTripped = true;
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  console.error(
+    `[DM Worker] Upstash quota exhausted (${where}) — exiting cleanly. ${message}`
+  );
+  clearInterval(heartbeatTimer);
+  clearInterval(pollTimer);
+  // worker.close() can hang on the dead Redis connection — force the exit.
+  setTimeout(() => process.exit(2), 10_000);
+  void worker.close().then(
+    () => process.exit(2),
+    () => process.exit(2)
+  );
+}
+worker.on("error", (err) => {
+  if (isQuotaExceeded(err)) tripQuotaBreaker("bullmq", err);
+});
 
 console.log("[DM Worker] Started");
 
@@ -23,6 +59,10 @@ async function heartbeat() {
       startedAt,
     });
   } catch (error) {
+    if (isQuotaExceeded(error)) {
+      tripQuotaBreaker("heartbeat", error);
+      return;
+    }
     const message = error instanceof Error ? error.message : "Unknown error";
     console.error("[DM Worker] Heartbeat failed:", message);
   }
@@ -39,6 +79,10 @@ async function poll() {
     }
     await reconcileComments();
   } catch (error) {
+    if (isQuotaExceeded(error)) {
+      tripQuotaBreaker("comment-poll", error);
+      return;
+    }
     const message = error instanceof Error ? error.message : "Unknown error";
     console.error("[DM Worker] Comment reconciliation failed:", message);
   }

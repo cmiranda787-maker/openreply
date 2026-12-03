@@ -1589,9 +1589,12 @@ async function recordWorkerFailure(
 }
 
 export function createDMWorker(): Worker<DmQueueJob> {
+  // Shadow soak: one in-flight job is plenty and keeps BullMQ's idle Redis
+  // blocking loops at a minimum on the Upstash free tier (2026-10-06).
+  const concurrency = Number(process.env.DM_WORKER_CONCURRENCY ?? 1);
   const worker = new Worker<DmQueueJob>("dm-processing", processJob, {
     connection: getRedisConnection(),
-    concurrency: 5,
+    concurrency,
     settings: {
       backoffStrategy: (attemptsMade: number) =>
         BACKOFF_DELAYS[Math.min(attemptsMade - 1, BACKOFF_DELAYS.length - 1)],
